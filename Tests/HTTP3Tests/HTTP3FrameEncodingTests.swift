@@ -238,7 +238,7 @@ struct HTTP3FrameEncodingTests {
 
 /// Runs `encode` on a span of exactly `length` bytes and returns what it wrote. A `length` that is too small traps.
 @available(anyAppleOS 27, *)
-private func encodeWithExactRoom(_ length: Int, _ encode: (inout OutputRawSpan) -> Void) -> [UInt8] {
+func encodeWithExactRoom(_ length: Int, _ encode: (inout OutputRawSpan) -> Void) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: length)
     let written = bytes.withUnsafeMutableBytes { buffer in
         var output = OutputRawSpan(buffer: buffer, initializedCount: 0)
