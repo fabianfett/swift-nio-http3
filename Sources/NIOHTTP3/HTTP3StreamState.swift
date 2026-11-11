@@ -14,6 +14,7 @@
 
 @_spi(PackageInternal) public import HTTP3
 public import HTTPTypes
+public import NIOQUIC
 public import NIOQUICHelpers
 
 /// The HTTP/3 layer's own state for a stream.
@@ -55,6 +56,14 @@ struct HTTP3StreamCore: ~Copyable {
     /// through the core, as the generic code can't see it.
     var validator: HTTP3RequestStreamValidator
 
+    /// The events of the current visit.
+    @usableFromInline
+    var events: QUICStreamEvents
+
+    /// Whether the stream was counted as an open request stream by the connection.
+    @usableFromInline
+    var isTracked: Bool
+
     /// The shortest run of contiguous bytes a unidirectional stream's type needs.
     @usableFromInline
     var streamTypeNeed: UInt8
@@ -73,6 +82,8 @@ struct HTTP3StreamCore: ~Copyable {
         )
         self.writer = HTTP3MessageWriter()
         self.validator = HTTP3RequestStreamValidator(connectionType: context.isServer ? .server : .client)
+        self.events = []
+        self.isTracked = false
         self.streamTypeNeed = 1
         self.pendingStopSending = nil
     }
@@ -133,6 +144,88 @@ extension HTTP3StreamCore {
         self.validator.outboundHasEnded
     }
 }
+
+/// The state of one HTTP/3 stream: the HTTP/3 layer's own, and the user's state for requests.
+///
+/// This is the `StreamState` of every ``HTTP3ServerConsumer`` and ``HTTP3ClientConsumer``. It's noncopyable: the
+/// stream's state only ever lives in the stream table, which hands it out `inout`.
+@available(anyAppleOS 27, *)
+public struct HTTP3StreamState<RequestState>: ~Copyable {
+    @usableFromInline
+    var core: HTTP3StreamCore
+
+    @usableFromInline
+    var _state: RequestState?
+
+    @inlinable
+    init(core: consuming HTTP3StreamCore, state: RequestState?) {
+        self.core = core
+        self._state = state
+    }
+
+    /// The user's state for this request.
+    @inlinable
+    public var state: RequestState {
+        _read {
+            yield self._state!
+        }
+        _modify {
+            yield &self._state!
+        }
+    }
+
+    /// The events which happened to the stream since it was last visited.
+    @inlinable
+    public var events: QUICStreamEvents {
+        self.core.events
+    }
+
+    /// Whether the whole inbound message has been read.
+    @inlinable
+    public var isInboundComplete: Bool {
+        self.core.reader.isComplete
+    }
+
+    /// Whether the end of the outbound message has been written.
+    @inlinable
+    public var isOutboundComplete: Bool {
+        self.core.outboundHasEnded
+    }
+}
+
+@available(anyAppleOS 27, *)
+extension HTTP3StreamState {
+    /// Aborts the stream in both directions, with H3\_REQUEST\_CANCELLED unless given another code.
+    ///
+    /// Reads made afterwards fail with `error`, once.
+    @inlinable
+    public mutating func cancel<Consumer: QUICStreamConsumer & ~Copyable>(
+        code: HTTP3ErrorCode = .requestCancelled,
+        stream: inout QUICStream<Consumer>
+    ) {
+        Self._cancel(&self.core, error: nil, code: code, stream: &stream)
+    }
+
+    @inlinable
+    static func _cancel<Consumer: QUICStreamConsumer & ~Copyable>(
+        _ core: inout HTTP3StreamCore,
+        error: HTTP3Error?,
+        code: HTTP3ErrorCode,
+        stream: inout QUICStream<Consumer>
+    ) {
+        let applicationCode = core.reader.cancelled(code: code, error: error)
+        if stream.isReceiveOpen {
+            stream.sendStopSending(code: applicationCode)
+        }
+        if stream.isSendOpen {
+            stream.sendResetStream(code: applicationCode)
+        }
+    }
+}
+
+@available(anyAppleOS 27, *)
+@available(*, unavailable)
+extension HTTP3StreamState: Sendable {}
 
 @available(anyAppleOS 27, *)
 @available(*, unavailable)

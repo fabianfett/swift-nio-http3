@@ -107,7 +107,7 @@ final class HTTP3ConnectionContext {
 
         switch self.stateMachine.initialize() {
         case .createControlStream:
-            ()  // Opened once the connection is active.
+            ()  // Opened once the connection is active, see `openControlStream`.
         case .createControlAndDecoderStreams:
             preconditionFailure("A QPACK decoder stream is only needed for a dynamic table")
         case .none:

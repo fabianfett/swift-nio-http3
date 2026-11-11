@@ -12,7 +12,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-/// Configuration for an HTTP/3 connection whose streams are served without a `Channel` per stream.
+/// Configuration for an HTTP/3 connection whose streams are served by an ``HTTP3ServerConsumer`` or an
+/// ``HTTP3ClientConsumer``.
 @available(anyAppleOS 27, *)
 public struct HTTP3StreamsConfiguration: Sendable {
     /// The longest HEADERS frame payload accepted from the peer. A longer one is a connection error of type
