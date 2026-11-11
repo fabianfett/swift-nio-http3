@@ -15,6 +15,8 @@
 import HTTPTypes
 public import NIOCore
 public import NIOHTTPTypes
+public import NIOQUIC
+import NIOQUICHelpers
 
 /// The echo server of ``LightweightEchoServer``, built on the `Channel` based API of `NIOHTTP3` instead: one
 /// `Channel` per request stream, carrying `HTTPRequestPart`s.
@@ -77,3 +79,65 @@ public final class ChannelEchoHandler: ChannelInboundHandler {
 
 @available(*, unavailable)
 extension ChannelEchoHandler: Sendable {}
+
+/// Echoes the bytes of every QUIC stream back on it, without any HTTP/3: the floor for what the HTTP/3 layer
+/// adds on top of QUIC.
+///
+/// Like the HTTP/3 echo servers it streams, reading only as much as the stream will take back.
+@available(anyAppleOS 27, *)
+public struct QUICEchoConsumer: QUICStreamConsumer {
+    public struct StreamState {
+        var pending: ByteBuffer
+        var finished: Bool
+    }
+
+    public init() {}
+
+    public func makeStreamState(_ stream: inout QUICStream<Self>) -> StreamState {
+        StreamState(pending: ByteBuffer(), finished: false)
+    }
+
+    public func processStreams(_ streams: inout QUICStreamIterator<Self>) {
+        while var visit = streams.next() {
+            if visit.events.contains(.closed) {
+                continue
+            }
+
+            visit.withStream { stream, state in
+                guard !state.finished else { return }
+
+                // A stream which reports no room is visited with `writable` once it has some again.
+                var room = stream.writableBytes - state.pending.readableBytes
+                let outcome = stream.read { bytes in
+                    let taken = min(bytes.byteCount, max(room, 0))
+                    if taken > 0 {
+                        bytes.extracting(0..<taken).withUnsafeBytes { _ = state.pending.writeBytes($0) }
+                        room -= taken
+                    }
+                    return taken
+                }
+
+                let fin: Bool
+                switch outcome {
+                case .endOfStream:
+                    fin = true
+                case .read, .nothingAvailable:
+                    fin = false
+                }
+
+                guard fin || state.pending.readableBytes > 0 else { return }
+                if state.pending.readableBytes > 0 {
+                    stream.write(state.pending)
+                    state.pending = ByteBuffer()
+                }
+                state.finished = fin
+                do {
+                    try stream.flush(fin: fin)
+                } catch {
+                    state.finished = true
+                    stream.sendResetStream(code: QUICApplicationErrorCode(0)!)
+                }
+            }
+        }
+    }
+}

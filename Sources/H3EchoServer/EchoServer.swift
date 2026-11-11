@@ -26,6 +26,8 @@ public enum EchoServerAPI: String, CaseIterable, Sendable {
     case lightweight
     /// ``ChannelEchoHandler``: `NIOHTTP3`, with a `Channel` per stream.
     case channel
+    /// ``QUICEchoConsumer``: QUIC only, no HTTP/3.
+    case quic
 }
 
 /// Starts echo servers.
@@ -37,7 +39,8 @@ public enum EchoServer {
     ///   - api: What to build the server on.
     ///   - host: The address to bind to.
     ///   - port: The port to bind to, `0` for any.
-    ///   - quicConfiguration: The QUIC configuration. Its application protocols must include `h3`.
+    ///   - quicConfiguration: The QUIC configuration. Its application protocols must match the API: `h3` for the
+    ///     HTTP/3 ones.
     ///   - settings: The HTTP/3 settings the HTTP/3 servers send.
     ///   - group: The event loops to use.
     ///   - vectorReadCount: How many datagrams to read per system call, on Linux.
@@ -90,6 +93,17 @@ public enum EchoServer {
                             settings: settings,
                             logger: logger
                         )
+
+                    case .quic:
+                        handler = QUICHandler<QUICEchoConsumer>(
+                            channel: channel,
+                            quicConfiguration: quicConfiguration,
+                            asyncVerifier: nil,
+                            authenticator: authenticator,
+                            logger: logger
+                        ) { _ in
+                            QUICEchoConsumer()
+                        }
                     }
                     try channel.pipeline.syncOperations.addHandler(handler)
                 }
