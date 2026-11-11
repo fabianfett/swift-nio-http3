@@ -208,6 +208,244 @@ struct IncompleteResponse: Error {
     var cause: (any Error)?
 }
 
+// MARK: - Lightweight client
+
+/// An HTTP/3 client on `HTTP3ClientConsumer` which writes a request and collects the response.
+///
+/// It writes the request body only as fast as the stream takes it, and stops reading the response body while
+/// its request's read gate is closed: together they exercise back pressure in both directions.
+@available(anyAppleOS 27, *)
+struct StreamsTestClient: HTTP3ClientConsumer {
+    struct RequestState {
+        /// What's left of the request body to write.
+        var toSend: ByteBuffer
+        var trailers: HTTPFields?
+        /// The response so far.
+        var response: HTTPResponse?
+        var interimResponses: [HTTPResponse]
+        var body: ByteBuffer
+        let promise: EventLoopPromise<CollectedResponse>
+        /// While `true`, response body bytes aren't read.
+        let readGate: NIOLockedValueBox<Bool>
+        /// The number of request body bytes written so far.
+        let written: NIOLockedValueBox<Int>
+        var isComplete: Bool
+        /// Set when the test wrote the stream itself, rather than through the HTTP/3 layer.
+        var writesRaw: Bool
+    }
+
+    let http3Connection: HTTP3Connection<Self>
+
+    func processRequest(_ request: inout HTTP3StreamState<RequestState>, stream: inout QUICStream<Self>) {
+        Self.drive(&request, stream: &stream)
+    }
+
+    func requestStreamClosed(_ request: inout HTTP3StreamState<RequestState>, error: (any Error)?) {
+        if !request.state.isComplete {
+            request.state.isComplete = true
+            request.state.promise.fail(IncompleteResponse(cause: error))
+        }
+    }
+
+    /// Writes as much of the request as the stream takes, then reads as much of the response as is there.
+    static func drive(_ request: inout HTTP3StreamState<RequestState>, stream: inout QUICStream<Self>) {
+        guard !request.state.isComplete else { return }
+
+        if !request.state.writesRaw {
+            Self.write(&request, stream: &stream)
+        }
+        Self.read(&request, stream: &stream)
+    }
+
+    private static func write(_ request: inout HTTP3StreamState<RequestState>, stream: inout QUICStream<Self>) {
+        do {
+            var wrote = false
+            while request.state.toSend.readableBytes > 0 {
+                let room = request.writableBytes(&stream)
+                guard room > 0 else { break }
+                let length = min(room, request.state.toSend.readableBytes, 16 * 1024)
+                let chunk = request.state.toSend.readSlice(length: length)!
+                try request.writeBody(chunk, to: &stream)
+                request.state.written.withLockedValue { $0 += length }
+                wrote = true
+            }
+
+            if request.state.toSend.readableBytes == 0, !request.isOutboundComplete {
+                try request.writeEnd(trailers: request.state.trailers, to: &stream)
+            } else if wrote {
+                try request.flush(&stream)
+            }
+        } catch {
+            request.state.isComplete = true
+            request.state.promise.fail(error)
+            request.cancel(stream: &stream)
+        }
+    }
+
+    private static func read(_ request: inout HTTP3StreamState<RequestState>, stream: inout QUICStream<Self>) {
+        guard !request.state.isComplete else { return }
+        if !request.state.readGate.withLockedValue({ $0 }) {
+            request.resumeReading()
+        }
+        do {
+            while !request.state.isComplete,
+                let part = try request.readResponsePart(
+                    from: &stream,
+                    body: { bytes, state in
+                        if state.readGate.withLockedValue({ $0 }) {
+                            return 0
+                        }
+                        bytes.withUnsafeBytes { _ = state.body.writeBytes($0) }
+                        return bytes.byteCount
+                    }
+                )
+            {
+                switch part {
+                case .head(let head):
+                    if head.status.kind == .informational {
+                        request.state.interimResponses.append(head)
+                    } else {
+                        request.state.response = head
+                    }
+                case .body:
+                    ()
+                case .end(let trailers):
+                    request.state.isComplete = true
+                    request.state.promise.succeed(
+                        CollectedResponse(
+                            interimResponses: request.state.interimResponses,
+                            head: request.state.response!,
+                            body: request.state.body,
+                            trailers: trailers
+                        )
+                    )
+                }
+            }
+        } catch {
+            request.state.isComplete = true
+            request.state.promise.fail(error)
+        }
+    }
+}
+
+/// A `StreamsTestClient` connected to a server.
+@available(anyAppleOS 27, *)
+struct StreamsClient: Sendable {
+    let client: LightweightClient<StreamsTestClient>
+
+    var closeFuture: EventLoopFuture<Void> {
+        self.client.closeFuture
+    }
+
+    static func connect(
+        to address: SocketAddress,
+        credentials: Credentials,
+        group: any EventLoopGroup = MultiThreadedEventLoopGroup.singleton
+    ) async throws -> StreamsClient {
+        let client = try await LightweightClient<StreamsTestClient>.connect(
+            to: address,
+            credentials: credentials,
+            group: group
+        ) { connection in
+            StreamsTestClient(http3Connection: connection)
+        }
+        return StreamsClient(client: client)
+    }
+
+    /// Starts a request, returning its handle and the future of its response.
+    ///
+    /// - Parameters:
+    ///   - head: The request head.
+    ///   - body: The request body.
+    ///   - trailers: The request's trailers.
+    ///   - readGate: While `true`, the response body isn't read.
+    ///   - written: Counts the request body bytes written.
+    ///   - writeRaw: If set, writes the request straight to the QUIC stream instead of `head`, `body` and
+    ///     `trailers`.
+    /// - Returns: The handle of the request's stream, and the future of its response.
+    /// - Throws: If the request can't be opened.
+    func start(
+        _ head: HTTPRequest,
+        body: ByteBuffer = ByteBuffer(),
+        trailers: HTTPFields? = nil,
+        readGate: NIOLockedValueBox<Bool> = NIOLockedValueBox(false),
+        written: NIOLockedValueBox<Int> = NIOLockedValueBox(0),
+        writeRaw: (@Sendable (_ stream: inout QUICStream<StreamsTestClient>) throws -> Void)? = nil
+    ) async throws -> (QUICStreamHandle, EventLoopFuture<CollectedResponse>) {
+        let connection = self.client.connection
+        return try await connection.eventLoop.submit {
+            let promise = connection.eventLoop.makePromise(of: CollectedResponse.self)
+            let state = StreamsTestClient.RequestState(
+                toSend: body,
+                trailers: trailers,
+                response: nil,
+                interimResponses: [],
+                body: ByteBuffer(),
+                promise: promise,
+                readGate: readGate,
+                written: written,
+                isComplete: false,
+                writesRaw: writeRaw != nil
+            )
+            do {
+                let (handle, _) = try connection.value.openRequest(state: state) { request, stream in
+                    if let writeRaw {
+                        try writeRaw(&stream)
+                    } else {
+                        try request.writeRequestHead(head, to: &stream)
+                        StreamsTestClient.drive(&request, stream: &stream)
+                    }
+                }
+                return (handle, promise.futureResult)
+            } catch {
+                promise.fail(error)
+                throw error
+            }
+        }.get()
+    }
+
+    /// Starts a request which is written straight to the QUIC stream, past the HTTP/3 layer, and returns its handle
+    /// and the future of its response.
+    ///
+    /// - Parameters:
+    ///   - frames: The request's frames.
+    ///   - fin: Whether the frames end the stream.
+    ///   - readGate: While `true`, the response body isn't read.
+    /// - Returns: The handle of the request's stream, and the future of its response.
+    /// - Throws: If the request can't be opened.
+    func start(
+        rawFrames frames: ByteBuffer,
+        fin: Bool = true,
+        readGate: NIOLockedValueBox<Bool> = NIOLockedValueBox(false)
+    ) async throws -> (QUICStreamHandle, EventLoopFuture<CollectedResponse>) {
+        try await self.start(.get(), readGate: readGate) { stream in
+            stream.write(frames)
+            try stream.flush(fin: fin)
+        }
+    }
+
+    func request(
+        _ head: HTTPRequest,
+        body: ByteBuffer = ByteBuffer(),
+        trailers: HTTPFields? = nil
+    ) async throws -> CollectedResponse {
+        try await self.start(head, body: body, trailers: trailers).1.get(timeout: .seconds(30))
+    }
+
+    /// Carries on with a request outside of a visit, e.g. after its read gate opened.
+    func resume(_ handle: QUICStreamHandle) async throws {
+        try await self.client.withConnection { connection in
+            _ = try connection.withRequest(handle) { request, stream in
+                StreamsTestClient.drive(&request, stream: &stream)
+            }
+        }
+    }
+
+    func close() async throws {
+        try await self.client.close()
+    }
+}
+
 // MARK: - Channel client
 
 /// Collects the response on a request stream channel.
@@ -342,6 +580,18 @@ extension HTTPRequest {
 
     static func get(_ path: String = "/") -> HTTPRequest {
         HTTPRequest(method: .get, scheme: "https", authority: "localhost", path: path)
+    }
+}
+
+extension ByteBuffer {
+    /// Bytes which are different at each offset, so a misordered echo doesn't match.
+    static func pattern(count: Int, seed: UInt8 = 0) -> ByteBuffer {
+        var buffer = ByteBuffer()
+        buffer.reserveCapacity(count)
+        for index in 0..<count {
+            buffer.writeInteger(UInt8(truncatingIfNeeded: index &* 31 &+ Int(seed)))
+        }
+        return buffer
     }
 }
 

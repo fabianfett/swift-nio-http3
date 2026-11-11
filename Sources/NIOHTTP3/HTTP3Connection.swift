@@ -173,9 +173,11 @@ extension HTTP3Connection {
         return channel.close()
     }
 
-    /// Opens a request stream (clients only) and runs `body` on it.
+    /// Opens a request stream (clients only) and runs `body` on it, to write the request.
     ///
-    /// The stream is visited in ``HTTP3Consumer/processRequest(_:stream:)`` from then on.
+    /// The request may be written straight away. It's sent once the stack assigned the stream an ID,
+    /// which may be later if the server's stream limit was reached. The response is read in
+    /// ``HTTP3Consumer/processRequest(_:stream:)``.
     ///
     /// - Parameters:
     ///   - state: The request's state.
@@ -204,7 +206,8 @@ extension HTTP3Connection {
                 state: HTTP3StreamState(core: HTTP3StreamCore(kind: .request, context: context), state: state)
             )
             let result = try streams.withStream(handle: handle) { stream, request in
-                try body(&request, &stream)
+                defer { request._sendPendingWrites(&stream) }
+                return try body(&request, &stream)
             }
             // The stream was only just opened, so it's there.
             return (handle, result!)
@@ -234,6 +237,7 @@ extension HTTP3Connection {
         let result = try quic.assumeIsolated().withStreams { streams throws -> Result? in
             try streams.withStream(handle: handle) { stream, request throws -> Result? in
                 guard request.core.kind == .request else { return nil }
+                defer { request._sendPendingWrites(&stream) }
                 return try body(&request, &stream)
             } ?? nil
         }

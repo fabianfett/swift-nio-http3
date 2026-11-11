@@ -16,6 +16,9 @@
 /// ``HTTP3ClientConsumer``.
 @available(anyAppleOS 27, *)
 public struct HTTP3StreamsConfiguration: Sendable {
+    /// Whether to Huffman encode field values where that is shorter.
+    public var preferHuffmanEncoding: Bool
+
     /// The longest HEADERS frame payload accepted from the peer. A longer one is a connection error of type
     /// H3\_EXCESSIVE\_LOAD.
     ///
@@ -23,7 +26,13 @@ public struct HTTP3StreamsConfiguration: Sendable {
     /// held at once.
     public var maximumHeadersFrameLength: Int
 
+    /// The largest body part which is copied into the DATA frame alongside its header. Larger ones are sent
+    /// without copying, as a separate buffer.
+    public var maximumCopiedBodyLength: Int
+
     public init() {
+        self.preferHuffmanEncoding = true
         self.maximumHeadersFrameLength = 256 * 1024
+        self.maximumCopiedBodyLength = 4096
     }
 }

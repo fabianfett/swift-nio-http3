@@ -172,6 +172,7 @@ extension HTTP3Consumer {
 
         visit.withStream { stream, request in
             request.core.events = events
+            request.core.writer.unsentBytes = 0
 
             if let resetCode {
                 request.core.reader.peerReset(code: resetCode)
@@ -189,6 +190,8 @@ extension HTTP3Consumer {
             }
 
             self.processRequest(&request, stream: &stream)
+            // Whatever was written before the stream had an ID, and in this visit, goes out together.
+            request._sendPendingWrites(&stream)
 
             guard closed else { return }
 

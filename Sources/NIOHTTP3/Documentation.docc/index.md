@@ -35,4 +35,6 @@ Serve the streams of a connection without a `Channel` per stream, on top of NIOQ
 - ``HTTP3Consumer``
 - ``HTTP3Connection``
 - ``HTTP3StreamState``
+- ``HTTP3RequestPart``
+- ``HTTP3ResponsePart``
 - ``HTTP3StreamsConfiguration``

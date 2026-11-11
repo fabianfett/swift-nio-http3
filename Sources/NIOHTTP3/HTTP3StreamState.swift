@@ -147,8 +147,15 @@ extension HTTP3StreamCore {
 
 /// The state of one HTTP/3 stream: the HTTP/3 layer's own, and the user's state for requests.
 ///
-/// This is the `StreamState` of every ``HTTP3ServerConsumer`` and ``HTTP3ClientConsumer``. It's noncopyable: the
-/// stream's state only ever lives in the stream table, which hands it out `inout`.
+/// This is the `StreamState` of every ``HTTP3ServerConsumer`` and ``HTTP3ClientConsumer``. For a request
+/// stream, it is how the request is read and written: see ``readRequestPart(from:body:)`` and
+/// ``writeResponseHead(_:to:)`` for servers, and ``writeRequestHead(_:to:)`` and
+/// ``readResponsePart(from:body:)`` for clients.
+///
+/// Reading and writing take the `QUICStream` the state belongs to, which the consumer is handed alongside it.
+/// Write to that stream only through this type: it frames what's written.
+///
+/// It's noncopyable: the stream's state only ever lives in the stream table, which hands it out `inout`.
 @available(anyAppleOS 27, *)
 public struct HTTP3StreamState<RequestState>: ~Copyable {
     @usableFromInline

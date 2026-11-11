@@ -15,7 +15,7 @@
 @_spi(PackageInternal) import HTTP3
 public import NIOQUICHelpers
 
-/// Checks the parts written to one request stream may be written.
+/// Checks the parts written to one request stream may be written, and keeps the bookkeeping of sending them.
 ///
 /// The order of the parts (RFC 9114 § 4.1: a head, any number of body parts, optional trailers, then the end) is
 /// checked by the stream's ``HTTP3RequestStreamValidator``, which the caller passes in: it sees both directions of
@@ -26,8 +26,25 @@ struct HTTP3MessageWriter {
     /// Set when the peer sent STOP\_SENDING: nothing may be written any more.
     private var stopSendingCode: QUICApplicationErrorCode?
 
+    /// Whether something was written which hasn't been sent yet. Writes are sent together when the visit (or
+    /// out of band access) ends, once the stack assigned the stream its ID if it hadn't yet, or when the room
+    /// the stream reported is used up.
+    @usableFromInline
+    var flushPending: Bool
+
+    /// Whether the pending flush finishes the send side.
+    @usableFromInline
+    var finPending: Bool
+
+    /// The number of bytes written which haven't been sent yet.
+    @usableFromInline
+    var unsentBytes: Int
+
     init() {
         self.stopSendingCode = nil
+        self.flushPending = false
+        self.finPending = false
+        self.unsentBytes = 0
     }
 
     @usableFromInline
