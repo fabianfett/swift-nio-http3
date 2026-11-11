@@ -335,9 +335,11 @@ enum InboundProgress: CaseIterable, Sendable {
             try validator.willWriteHead(isInformational: false)
         }
         // The rejected head left the state as it was.
+        #expect(validator.outboundHasEnded == false)
         #expect(throws: Never.self) {
             if trailers { try validator.willWriteTrailers() } else { try validator.willEnd() }
         }
+        #expect(validator.outboundHasEnded == true)
 
         // The trailers or the end ended the message.
         expectMisuse("A head was already written") { () throws(HTTP3Error) in

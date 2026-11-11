@@ -400,6 +400,15 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
 
     // MARK: Outbound
 
+    /// Whether the outbound message has ended, with or without trailers.
+    package var outboundHasEnded: Bool {
+        switch self.outboundState {
+        case .awaitingHead: false
+        case .writingBody: false
+        case .ended: true
+        }
+    }
+
     /// Checks a head may be written now.
     ///
     /// - Parameter isInformational: Whether it's an interim (1xx) response, which only a server may send, and which
