@@ -244,6 +244,53 @@ extension HTTP3Connection {
         return result ?? nil
     }
 
+    /// Starts shutting down gracefully (RFC 9114 § 5.2).
+    ///
+    /// A server sends a first GOAWAY which tells the client to stop opening requests, then a second one
+    /// after ``HTTP3StreamsConfiguration/gracefulShutdownDelay`` which says which requests it will still
+    /// process; it closes the connection once they're done. A client sends a single GOAWAY.
+    ///
+    /// - Precondition: Called on the connection's event loop.
+    public func initiateGracefulShutdown() {
+        self.eventLoop.assertInEventLoop()
+        self.sendGoaway(final: false)
+    }
+
+    private func sendGoaway(final: Bool) {
+        let context = self.context
+        guard let quic = self.box.connection,
+            let action = context.sendGoaway(final: final)
+        else {
+            return
+        }
+
+        _ = quic.assumeIsolated().withStreams { streams in
+            if let control = action.controlStream {
+                _ = streams.withStream(handle: control) { stream, _ in
+                    stream._append(maxLength: HTTP3ConnectionContext.goawayFrameLength(action.goawayID)) { output in
+                        HTTP3ConnectionContext.appendGoawayFrame(action.goawayID, into: &output)
+                    }
+                    try? stream.flush()
+                }
+            }
+
+            for id in action.cancel {
+                context.pendingCancellations.append((id, HTTP3ConnectionContext.rejectedByGoawayError))
+            }
+            Consumer._applyCancellations(&streams, context: context)
+        }
+
+        context.finishGoaway(closeNow: action.closeNow)
+
+        if !final && context.isServer {
+            let connection = self
+            self.eventLoop.assumeIsolated().scheduleTask(
+                in: context.configuration.gracefulShutdownDelay
+            ) {
+                connection.sendGoaway(final: true)
+            }
+        }
+    }
 }
 
 /// Opens the control stream once the connection is up, and follows the connection's lifecycle.
@@ -281,6 +328,21 @@ final class HTTP3ConnectionEventsHandler<Consumer: HTTP3Consumer>: ChannelInboun
             self.context.peerClosedConnection(error)
         }
         context.fireErrorCaught(error)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is ChannelShouldQuiesceEvent {
+            // Graceful shutdown is HTTP/3's business: RFC 9114 § 5.2.
+            self.initiateGracefulShutdown()
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    private func initiateGracefulShutdown() {
+        guard let connection = self.box.connection else { return }
+        // Rebuild the handle: it's only a pair of references.
+        HTTP3Connection<Consumer>(context: self.context, box: self.box, channel: connection.channel)
+            .initiateGracefulShutdown()
     }
 
     private func openControlStream() {

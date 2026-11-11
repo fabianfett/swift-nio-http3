@@ -12,6 +12,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+public import NIOCore
+
 /// Configuration for an HTTP/3 connection whose streams are served by an ``HTTP3ServerConsumer`` or an
 /// ``HTTP3ClientConsumer``.
 @available(anyAppleOS 27, *)
@@ -26,6 +28,10 @@ public struct HTTP3StreamsConfiguration: Sendable {
     /// held at once.
     public var maximumHeadersFrameLength: Int
 
+    /// How long a server waits between its first and second GOAWAY during graceful shutdown, so that requests
+    /// which were in flight when it started can still arrive (RFC 9114 § 5.2).
+    public var gracefulShutdownDelay: TimeAmount
+
     /// The largest body part which is copied into the DATA frame alongside its header. Larger ones are sent
     /// without copying, as a separate buffer.
     public var maximumCopiedBodyLength: Int
@@ -33,6 +39,7 @@ public struct HTTP3StreamsConfiguration: Sendable {
     public init() {
         self.preferHuffmanEncoding = true
         self.maximumHeadersFrameLength = 256 * 1024
+        self.gracefulShutdownDelay = .milliseconds(100)
         self.maximumCopiedBodyLength = 4096
     }
 }

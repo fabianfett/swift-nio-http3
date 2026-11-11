@@ -20,7 +20,7 @@ public import NIOQUIC
 public import NIOQUICHelpers
 @_spi(PackageInternal) import QPACK
 
-/// The connection-wide HTTP/3 state: the control streams, SETTINGS, the peer's GOAWAY and QPACK.
+/// The connection-wide HTTP/3 state: the control streams, SETTINGS, GOAWAY and QPACK.
 ///
 /// This is shared by every stream on the connection and deliberately not generic: only the thin layer which
 /// touches `QUICStream` is, so that it can be specialized for the user's consumer.
@@ -78,6 +78,9 @@ final class HTTP3ConnectionContext {
     @usableFromInline
     private(set) var connectionError: HTTP3Error?
 
+    /// Request streams which are currently open.
+    private var openRequestStreams: Int
+
     init(
         isServer: Bool,
         settings: HTTP3Settings,
@@ -104,6 +107,7 @@ final class HTTP3ConnectionContext {
         self.pendingCancellations = []
         self.isClosing = false
         self.connectionError = nil
+        self.openRequestStreams = 0
 
         switch self.stateMachine.initialize() {
         case .createControlStream:
@@ -198,8 +202,11 @@ final class HTTP3ConnectionContext {
     func inboundRequestStreamReceived(id: QUICStreamID) -> QUICApplicationErrorCode? {
         switch self.stateMachine.inboundRequestStreamReceived(streamID: id) {
         case .addHandlers:
+            self.openRequestStreams += 1
             return nil
         case .emitStreamError(let error):
+            // It's open until it's reported closed, like an accepted one.
+            self.openRequestStreams += 1
             self.logger.trace("Rejecting inbound request stream", metadata: ["quic.stream.id": "\(id)"])
             return QUICApplicationErrorCode(error.h3ErrorCode ?? .requestRejected)
         case .emitConnectionError(let error):
@@ -222,12 +229,14 @@ final class HTTP3ConnectionContext {
     /// The stack assigned an ID to a request stream this endpoint opened.
     @usableFromInline
     func outboundRequestStreamOpened(id: QUICStreamID) {
+        self.openRequestStreams += 1
         self.stateMachine.outboundRequestStreamReady(streamID: id)
     }
 
     /// A request stream which was accepted, rejected or opened has closed.
     @usableFromInline
     func requestStreamClosed(id: QUICStreamID) {
+        self.openRequestStreams -= 1
         switch self.stateMachine.streamClosed(streamID: id, streamType: .request) {
         case .closeConnection:
             self.logger.trace("Closing the connection: GOAWAY was exchanged and no request streams are open")
@@ -754,6 +763,98 @@ final class HTTP3ConnectionContext {
             )
         }
         self.qpackDecoderInstructions.discardReadBytes()
+    }
+
+    // MARK: Graceful shutdown
+
+    /// What a GOAWAY requires of the streams.
+    @usableFromInline
+    struct GoawayAction {
+        /// The control stream to write the GOAWAY frame to.
+        @usableFromInline
+        var controlStream: QUICStreamHandle?
+        /// The ID the GOAWAY frame carries.
+        @usableFromInline
+        var goawayID: HTTP3GoawayID
+        /// The requests which will no longer be processed.
+        @usableFromInline
+        var cancel: [QUICStreamID]
+        /// Whether the connection can close now: nothing is in flight.
+        @usableFromInline
+        var closeNow: Bool
+    }
+
+    /// Starts shutting down: sends GOAWAY (RFC 9114 § 5.2).
+    ///
+    /// - Parameter final: For a server, whether this is the second GOAWAY, which carries the lowest request ID
+    ///   it won't process. The first one carries the highest possible ID, so requests in flight still arrive.
+    /// - Returns: What to do, or `nil` if a GOAWAY isn't to be sent.
+    @usableFromInline
+    func sendGoaway(final: Bool) -> GoawayAction? {
+        let id: HTTP3GoawayID
+        if final {
+            guard self.isServer, let next = self.stateMachine.nextExpectedClientInitiatedBidirectionalStreamID() else {
+                return nil
+            }
+            id = HTTP3GoawayID(rawValue: next.rawValue)
+        } else {
+            guard self.stateMachine.canInitiateGracefulShutdown() else { return nil }
+            // A client which never sent MAX_PUSH_ID accepts no pushes, so it may send zero (RFC 9114 § 5.2).
+            id = self.isServer ? .maxServerValue : HTTP3GoawayID(rawValue: 0)
+        }
+
+        switch self.stateMachine.sendGoaway(goawayID: id) {
+        case .some(.sendGoaway(let id, let idsToCancel, _)):
+            self.logger.trace("Sending GOAWAY", metadata: ["h3.goaway.id": "\(id)"])
+            return GoawayAction(
+                controlStream: self.outboundControlStream,
+                goawayID: id,
+                cancel: idsToCancel,
+                closeNow: final && self.openRequestStreams == 0
+            )
+        case .some(.closeImmediately):
+            self.closeGracefully()
+            return nil
+        case .some(.throwError(let error)):
+            self.logger.debug("Failed to send GOAWAY", metadata: ["error": "\(error)"])
+            return nil
+        case .none:
+            return nil
+        }
+    }
+
+    /// The number of bytes ``appendGoawayFrame(_:into:)`` appends.
+    @usableFromInline
+    static func goawayFrameLength(_ id: HTTP3GoawayID) -> Int {
+        HTTP3FrameEncoder.Length.goawayFrame(id)
+    }
+
+    /// Appends a GOAWAY frame carrying `id`.
+    ///
+    /// - Precondition: `output` has room for ``goawayFrameLength(_:)``.
+    @usableFromInline
+    static func appendGoawayFrame(_ id: HTTP3GoawayID, into output: inout OutputRawSpan) {
+        HTTP3FrameEncoder.encodeGoawayFrame(id, into: &output)
+    }
+
+    /// Closes the connection once shutdown has finished.
+    @usableFromInline
+    func finishGoaway(closeNow: Bool) {
+        if closeNow {
+            self.closeGracefully()
+        }
+    }
+
+    /// The error a request stream cancelled by this endpoint's GOAWAY is failed with.
+    @usableFromInline
+    static var rejectedByGoawayError: HTTP3Error {
+        HTTP3Error(
+            code: .rejected,
+            message: "Stream cancelled due to GOAWAY",
+            cause: nil,
+            errorCode: .requestRejected,
+            location: .here()
+        )
     }
 
     // MARK: Errors
