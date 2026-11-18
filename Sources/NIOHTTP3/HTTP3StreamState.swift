@@ -14,6 +14,7 @@
 
 @_spi(PackageInternal) public import HTTP3
 public import HTTPTypes
+public import NIOQUICHelpers
 
 /// The HTTP/3 layer's own state for a stream.
 ///
@@ -27,6 +28,15 @@ struct HTTP3StreamCore: ~Copyable {
         case request
         /// A request stream the peer opened, which this endpoint refused. Its bytes are discarded.
         case rejected
+        /// This endpoint's control stream.
+        case outboundControl
+        /// A unidirectional stream the peer opened, whose type hasn't been read yet.
+        case inboundUnidirectional
+        case inboundControl
+        case inboundQPACKEncoder
+        case inboundQPACKDecoder
+        /// A stream whose bytes are discarded.
+        case discarded
     }
 
     @usableFromInline
@@ -45,6 +55,14 @@ struct HTTP3StreamCore: ~Copyable {
     /// through the core, as the generic code can't see it.
     var validator: HTTP3RequestStreamValidator
 
+    /// The shortest run of contiguous bytes a unidirectional stream's type needs.
+    @usableFromInline
+    var streamTypeNeed: UInt8
+
+    /// A STOP\_SENDING to send once the current read is over.
+    @usableFromInline
+    var pendingStopSending: QUICApplicationErrorCode?
+
     @usableFromInline
     init(kind: Kind, context: HTTP3ConnectionContext) {
         self.kind = kind
@@ -55,6 +73,8 @@ struct HTTP3StreamCore: ~Copyable {
         )
         self.writer = HTTP3MessageWriter()
         self.validator = HTTP3RequestStreamValidator(connectionType: context.isServer ? .server : .client)
+        self.streamTypeNeed = 1
+        self.pendingStopSending = nil
     }
 }
 

@@ -111,3 +111,27 @@ extension HTTP3StreamType {
         }
     }
 }
+
+@available(anyAppleOS 27, *)
+extension HTTP3StreamType.Unidirectional {
+    /// The outcome of reading the type a unidirectional stream starts with.
+    package enum ReadResult {
+        /// The stream's type and the number of bytes it took.
+        case type(HTTP3StreamType.Unidirectional, length: Int)
+        /// `bytes` ends before the type does: at least `needed` bytes are needed.
+        case incomplete(needed: Int)
+    }
+
+    /// Reads the type at the start of `bytes`, the first bytes of a unidirectional stream.
+    package static func read(_ bytes: borrowing RawSpan) -> ReadResult {
+        guard bytes.byteCount > 0 else {
+            return .incomplete(needed: 1)
+        }
+        switch QUICVarint.read(bytes, at: 0) {
+        case .value(let rawValue, let length):
+            return .type(Self(rawValue: rawValue), length: length)
+        case .incomplete(let needed):
+            return .incomplete(needed: needed)
+        }
+    }
+}
