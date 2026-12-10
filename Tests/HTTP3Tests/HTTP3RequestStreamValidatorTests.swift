@@ -25,7 +25,8 @@ enum InboundProgress: CaseIterable, Sendable {
 }
 
 @Suite struct HTTP3RequestStreamValidatorTests {
-    /// A validator whose inbound message got as far as `progress`.
+    /// A validator whose inbound message got as far as `progress`. A client has written its request head, so that it
+    /// may receive a response.
     @available(anyAppleOS 27, *)
     static func makeValidator(
         _ connectionType: HTTP3ConnectionType,
@@ -33,11 +34,25 @@ enum InboundProgress: CaseIterable, Sendable {
     ) -> HTTP3RequestStreamValidator {
         var validator = HTTP3RequestStreamValidator(connectionType: connectionType)
         #expect(validator.connectionType == connectionType)
+        if connectionType == .client {
+            // A client writes its request whether or not it has received anything.
+            validator.expectWillWriteHead()
+        }
         if progress != .awaitingHead {
             validator.expectReceivedHead()
         }
         if progress == .ended {
             #expect(validator.receivedFrame(.headers, length: 0).kind == .decodeTrailers)
+        }
+        return validator
+    }
+
+    /// A validator which may write its head: a server has received the request head.
+    @available(anyAppleOS 27, *)
+    static func makeWriter(_ connectionType: HTTP3ConnectionType) -> HTTP3RequestStreamValidator {
+        var validator = HTTP3RequestStreamValidator(connectionType: connectionType)
+        if connectionType == .server {
+            validator.expectReceivedHead()
         }
         return validator
     }
@@ -286,6 +301,146 @@ enum InboundProgress: CaseIterable, Sendable {
         #expect(validator.receivedFrame(.data, length: 10).kind == .connectionError)
         #expect(validator.receivedEnd().isComplete)
     }
+
+    /// Unknown frames don't satisfy the need for a request head, so a client still can't get a response first.
+    @available(anyAppleOS 27, *)
+    @Test func inboundResponseBeforeRequest() {
+        var validator = HTTP3RequestStreamValidator(connectionType: .client)
+        #expect(validator.receivedFrame(.unknown(type: 0x21), length: 0).kind == .ignore)
+        expectH3ErrorEqual(
+            error: validator.receivedFrame(.headers, length: 0).extractStreamError(),
+            expectedCode: .malformedMessage,
+            expectedH3ErrorCode: .messageError,
+            expectedMessage: "A HTTP response was sent before a request"
+        )
+
+        // Once the request head is written, the response may come.
+        validator.expectWillWriteHead()
+        #expect(validator.receivedFrame(.headers, length: 0).kind == .decodeHead)
+    }
+
+    // MARK: Outbound
+
+    @available(anyAppleOS 27, *)
+    @Test(arguments: [HTTP3ConnectionType.client, .server], [true, false])
+    func outboundMessage(connectionType: HTTP3ConnectionType, trailers: Bool) {
+        var validator = Self.makeWriter(connectionType)
+        validator.expectWillWriteHead()
+        #expect(throws: Never.self) {
+            for _ in 0..<(trailers ? 2 : 0) {
+                try validator.willWriteBody()
+            }
+        }
+        expectMisuse("A head was already written") { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: false)
+        }
+        // The rejected head left the state as it was.
+        #expect(throws: Never.self) {
+            if trailers { try validator.willWriteTrailers() } else { try validator.willEnd() }
+        }
+
+        // The trailers or the end ended the message.
+        expectMisuse("A head was already written") { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: false)
+        }
+        expectMisuse("The message already ended") { () throws(HTTP3Error) in try validator.willWriteBody() }
+        expectMisuse("The message already ended") { () throws(HTTP3Error) in try validator.willWriteTrailers() }
+        expectMisuse("The message already ended") { () throws(HTTP3Error) in try validator.willEnd() }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test(arguments: [HTTP3ConnectionType.client, .server])
+    func outboundPartsBeforeHead(connectionType: HTTP3ConnectionType) {
+        var validator = Self.makeWriter(connectionType)
+        expectMisuse("The head must be written before the body") { () throws(HTTP3Error) in
+            try validator.willWriteBody()
+        }
+        expectMisuse("The head must be written before the end") { () throws(HTTP3Error) in
+            try validator.willWriteTrailers()
+        }
+        expectMisuse("The head must be written before the end") { () throws(HTTP3Error) in try validator.willEnd() }
+
+        // The rejected parts left the state as it was.
+        validator.expectWillWriteHead()
+        #expect(throws: Never.self) { try validator.willWriteBody() }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func outboundInterimResponses() {
+        var validator = Self.makeWriter(.server)
+        validator.expectWillWriteHead(isInformational: true)
+        validator.expectWillWriteHead(isInformational: true)
+        // Interim responses have no body: the final head is still to come.
+        expectMisuse("The head must be written before the body") { () throws(HTTP3Error) in
+            try validator.willWriteBody()
+        }
+        validator.expectWillWriteHead()
+        #expect(throws: Never.self) { try validator.willWriteBody() }
+        // No interim response may follow the final one.
+        expectMisuse("A head was already written") { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: true)
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func requestsAreNeverInformational() {
+        var validator = Self.makeWriter(.client)
+        expectMisuse("Only responses can be informational") { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: true)
+        }
+        // The rejected head left the state as it was: there is still no request.
+        #expect(validator.receivedFrame(.headers, length: 0).kind == .streamError)
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test(arguments: [true, false])
+    func outboundResponseBeforeRequest(isInformational: Bool) throws {
+        var validator = HTTP3RequestStreamValidator(connectionType: .server)
+        // This is a misuse of our own API, so the error isn't sent to the peer.
+        expectMisuse("A HTTP response was sent before a request", code: .malformedMessage) { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: isInformational)
+        }
+
+        // Nor while the request head is still being decoded.
+        try #require(validator.receivedFrame(.headers, length: 0).kind == .decodeHead)
+        expectMisuse("A HTTP response was sent before a request", code: .malformedMessage) { () throws(HTTP3Error) in
+            try validator.willWriteHead(isInformational: isInformational)
+        }
+
+        // Once the request head arrived, the response may be written, even after the request ended.
+        try validator.decodedHead(isInformational: false, fields: [], requestMethod: .get)
+        #expect(validator.receivedEnd().isComplete)
+        validator.expectWillWriteHead(isInformational: isInformational)
+        if isInformational {
+            validator.expectWillWriteHead()
+        }
+        #expect(throws: Never.self) {
+            try validator.willWriteBody()
+            try validator.willEnd()
+        }
+    }
+}
+
+/// Expects `body` to throw the error for a misuse of the outbound API, which is never sent to the peer.
+@available(anyAppleOS 27, *)
+private func expectMisuse(
+    _ message: String,
+    code: HTTP3Error.Code = .unexpectedFrame,
+    sourceLocation: SourceLocation = #_sourceLocation,
+    _ body: () throws(HTTP3Error) -> Void
+) {
+    do {
+        try body()
+        Issue.record("Expected an error: \(message)", sourceLocation: sourceLocation)
+    } catch {
+        expectH3ErrorEqual(
+            error: error,
+            expectedCode: code,
+            expectedH3ErrorCode: nil,
+            expectedMessage: message,
+            sourceLocation: sourceLocation
+        )
+    }
 }
 
 @available(anyAppleOS 27, *)
@@ -303,6 +458,18 @@ extension HTTP3RequestStreamValidator {
         }
         do {
             try self.decodedHead(isInformational: false, fields: fields, requestMethod: requestMethod)
+        } catch {
+            Issue.record(error, "The head was rejected", sourceLocation: sourceLocation)
+        }
+    }
+
+    /// Writes a head, which must be accepted.
+    fileprivate mutating func expectWillWriteHead(
+        isInformational: Bool = false,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        do {
+            try self.willWriteHead(isInformational: isInformational)
         } catch {
             Issue.record(error, "The head was rejected", sourceLocation: sourceLocation)
         }

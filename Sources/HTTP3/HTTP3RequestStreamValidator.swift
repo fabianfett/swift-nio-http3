@@ -14,19 +14,22 @@
 
 package import HTTPTypes
 
-/// Validates the order of the messages on a request stream (RFC 9114 § 4.1), and that their content matches their
-/// content-length (RFC 9114 § 4.1.2).
+/// Validates the order of the messages on a request stream (RFC 9114 § 4.1), in both directions, and that the peer's
+/// content matches its content-length (RFC 9114 § 4.1.2).
 ///
-/// "Inbound" is the peer's message: the request for a server, the response for a client. Each message is a head (for
-/// a response, possibly preceded by interim responses), any number of body parts, and optional trailers.
+/// "Inbound" is the peer's message: the request for a server, the response for a client. "Outbound" is ours. Each
+/// message is a head (for a response, possibly preceded by interim responses), any number of body parts, and optional
+/// trailers.
 ///
 /// The validator works on message events rather than frames, so it doesn't care how the frames are parsed or encoded:
-/// ``receivedFrame(_:length:)`` checks the type and length of the next frame before its payload is parsed, and
-/// ``decodedHead(isInformational:fields:requestMethod:)`` records the head once it has been decoded.
-/// ``receivedEnd()`` records the FIN.
 ///
-/// A rejected frame or head leaves the state as it was. The validator doesn't remember errors: the caller decides
-/// what an error means for the stream, and stops using the validator once the stream failed.
+/// - Inbound, ``receivedFrame(_:length:)`` checks the type and length of the next frame before its payload is parsed,
+///   and ``decodedHead(isInformational:fields:requestMethod:)`` records the head once it has been decoded.
+///   ``receivedEnd()`` records the FIN.
+/// - Outbound, the `willWrite…` methods and ``willEnd()`` check a part may be written, and throw if it may not.
+///
+/// A rejected event leaves the state as it was. The validator doesn't remember errors: the caller decides what an
+/// error means for the stream, and stops using the validator once the stream failed.
 @available(anyAppleOS 27, *)
 package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     private enum InboundState: ~Copyable {
@@ -43,10 +46,20 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         case ended
     }
 
+    private enum OutboundState: ~Copyable {
+        /// Nothing, or only interim responses, have been written.
+        case awaitingHead
+        /// The final head was written: body parts, trailers or the end may follow.
+        case writingBody
+        /// Trailers or the end ended the message.
+        case ended
+    }
+
     /// Whether this is the client's or the server's end of the stream.
     let connectionType: HTTP3ConnectionType
 
     private let inboundState: InboundState
+    private let outboundState: OutboundState
 
     private var isServer: Bool {
         self.connectionType == .server
@@ -61,13 +74,37 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         }
     }
 
-    package init(connectionType: HTTP3ConnectionType) {
-        self.init(connectionType: connectionType, inboundState: .awaitingHead)
+    /// Whether the (final) inbound head was recorded.
+    private var hasReceivedHead: Bool {
+        switch self.inboundState {
+        case .awaitingHead: false
+        case .decodingHead: false
+        case .awaitingBodyOrTrailers: true
+        case .ended: true
+        }
     }
 
-    private init(connectionType: HTTP3ConnectionType, inboundState: consuming InboundState) {
+    /// Whether the final outbound head is still to be written.
+    private var outboundAwaitsHead: Bool {
+        switch self.outboundState {
+        case .awaitingHead: true
+        case .writingBody: false
+        case .ended: false
+        }
+    }
+
+    package init(connectionType: HTTP3ConnectionType) {
+        self.init(connectionType: connectionType, inboundState: .awaitingHead, outboundState: .awaitingHead)
+    }
+
+    private init(
+        connectionType: HTTP3ConnectionType,
+        inboundState: consuming InboundState,
+        outboundState: consuming OutboundState
+    ) {
         self.connectionType = connectionType
         self.inboundState = inboundState
+        self.outboundState = outboundState
     }
 
     // MARK: Inbound
@@ -104,27 +141,53 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         // in the caller.
         precondition(!self.isDecodingHead, "A frame was validated before the head announced by decodeHead was recorded")
         let isServer = self.isServer
+        let outboundAwaitsHead = self.outboundAwaitsHead
         switch type {
         case .headers:
             switch consume self.inboundState {
             case .awaitingHead:
-                self = .init(connectionType: self.connectionType, inboundState: .decodingHead)
+                if !isServer && outboundAwaitsHead {
+                    // There is no request yet, so there can't be a response.
+                    self = .init(
+                        connectionType: self.connectionType,
+                        inboundState: .awaitingHead,
+                        outboundState: self.outboundState
+                    )
+                    return .streamError(Self.responseBeforeRequestError(errorCode: .messageError, location: .here()))
+                }
+                self = .init(
+                    connectionType: self.connectionType,
+                    inboundState: .decodingHead,
+                    outboundState: self.outboundState
+                )
                 return .decodeHead
 
             case .awaitingBodyOrTrailers(let verifier):
                 switch verifier.endOfMessage() {
                 case .valid:
-                    self = .init(connectionType: self.connectionType, inboundState: .ended)
+                    self = .init(
+                        connectionType: self.connectionType,
+                        inboundState: .ended,
+                        outboundState: self.outboundState
+                    )
                     return .decodeTrailers
                 case .malformed(let error):
-                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+                    self = .init(
+                        connectionType: self.connectionType,
+                        inboundState: .awaitingBodyOrTrailers(verifier),
+                        outboundState: self.outboundState
+                    )
                     return .streamError(HTTP3Error(error, location: .here()))
                 }
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = .init(connectionType: self.connectionType, inboundState: .ended)
+                self = .init(
+                    connectionType: self.connectionType,
+                    inboundState: .ended,
+                    outboundState: self.outboundState
+                )
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
                 )
@@ -138,7 +201,11 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             case .awaitingHead:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
+                self = .init(
+                    connectionType: self.connectionType,
+                    inboundState: .awaitingHead,
+                    outboundState: self.outboundState
+                )
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .awaitingHead, isServer: isServer, location: .here())
                 )
@@ -146,17 +213,29 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             case .awaitingBodyOrTrailers(let verifier):
                 switch verifier.receivedData(length: length) {
                 case .valid(let remaining):
-                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(remaining))
+                    self = .init(
+                        connectionType: self.connectionType,
+                        inboundState: .awaitingBodyOrTrailers(remaining),
+                        outboundState: self.outboundState
+                    )
                     return .body
                 case .malformed(let error):
-                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+                    self = .init(
+                        connectionType: self.connectionType,
+                        inboundState: .awaitingBodyOrTrailers(verifier),
+                        outboundState: self.outboundState
+                    )
                     return .streamError(HTTP3Error(error, location: .here()))
                 }
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = .init(connectionType: self.connectionType, inboundState: .ended)
+                self = .init(
+                    connectionType: self.connectionType,
+                    inboundState: .ended,
+                    outboundState: self.outboundState
+                )
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
                 )
@@ -219,7 +298,11 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         if isInformational {
             // RFC 9114 § 4.1: a response MAY consist of multiple messages when and only when one or more interim
             // responses (1xx) precede a final response to the same request. Interim responses have no content.
-            self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
+            self = .init(
+                connectionType: self.connectionType,
+                inboundState: .awaitingHead,
+                outboundState: self.outboundState
+            )
             return
         }
 
@@ -231,7 +314,11 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             }
         switch verdict {
         case .valid(let verifier):
-            self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+            self = .init(
+                connectionType: self.connectionType,
+                inboundState: .awaitingBodyOrTrailers(verifier),
+                outboundState: self.outboundState
+            )
         case .malformed(let error):
             throw HTTP3Error(error, location: .here())
         }
@@ -255,17 +342,17 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     package mutating func receivedEnd() -> InboundEndAction {
         switch consume self.inboundState {
         case .awaitingHead:
-            self = .init(connectionType: self.connectionType, inboundState: .ended)
+            self = .init(connectionType: self.connectionType, inboundState: .ended, outboundState: self.outboundState)
             return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
         case .decodingHead:
             // A head which was announced but not recorded hasn't been received. Callers record the head before they
             // handle the FIN. If one doesn't, an incomplete message is safer than trapping on the peer's FIN.
-            self = .init(connectionType: self.connectionType, inboundState: .ended)
+            self = .init(connectionType: self.connectionType, inboundState: .ended, outboundState: self.outboundState)
             return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
         case .awaitingBodyOrTrailers(let verifier):
-            self = .init(connectionType: self.connectionType, inboundState: .ended)
+            self = .init(connectionType: self.connectionType, inboundState: .ended, outboundState: self.outboundState)
             switch verifier.endOfMessage() {
             case .valid:
                 return .complete
@@ -274,7 +361,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             }
 
         case .ended:
-            self = .init(connectionType: self.connectionType, inboundState: .ended)
+            self = .init(connectionType: self.connectionType, inboundState: .ended, outboundState: self.outboundState)
             return .complete
         }
     }
@@ -308,6 +395,71 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                     location: location
                 )
             )
+        }
+    }
+
+    // MARK: Outbound
+
+    /// Checks a head may be written now.
+    ///
+    /// - Parameter isInformational: Whether it's an interim (1xx) response, which only a server may send, and which
+    ///   doesn't start the body.
+    /// - Throws: If a server hasn't received the request head yet, if a final head was already written, or if a client
+    ///   passes `isInformational`.
+    package mutating func willWriteHead(isInformational: Bool) throws(HTTP3Error) {
+        if self.isServer && !self.hasReceivedHead {
+            // There is no request yet, so there can't be a response.
+            throw Self.responseBeforeRequestError(errorCode: nil, location: .here())
+        }
+        guard self.outboundAwaitsHead else {
+            throw Self.orderError("A head was already written", location: .here())
+        }
+        if isInformational {
+            guard self.isServer else {
+                throw Self.orderError("Only responses can be informational", location: .here())
+            }
+            // Interim responses have no content, and the final head is still to come.
+            return
+        }
+        self = .init(connectionType: self.connectionType, inboundState: self.inboundState, outboundState: .writingBody)
+    }
+
+    /// Checks a body part may be written now.
+    package func willWriteBody() throws(HTTP3Error) {
+        switch self.outboundState {
+        case .writingBody:
+            return
+        case .awaitingHead:
+            throw Self.orderError("The head must be written before the body", location: .here())
+        case .ended:
+            throw Self.orderError("The message already ended", location: .here())
+        }
+    }
+
+    /// Checks trailers may be written now. Trailers end the outbound message.
+    package mutating func willWriteTrailers() throws(HTTP3Error) {
+        try self.end()
+    }
+
+    /// Checks the outbound message may end now, without trailers.
+    package mutating func willEnd() throws(HTTP3Error) {
+        try self.end()
+    }
+
+    private mutating func end() throws(HTTP3Error) {
+        switch consume self.outboundState {
+        case .writingBody:
+            self = .init(connectionType: self.connectionType, inboundState: self.inboundState, outboundState: .ended)
+        case .awaitingHead:
+            self = .init(
+                connectionType: self.connectionType,
+                inboundState: self.inboundState,
+                outboundState: .awaitingHead
+            )
+            throw Self.orderError("The head must be written before the end", location: .here())
+        case .ended:
+            self = .init(connectionType: self.connectionType, inboundState: self.inboundState, outboundState: .ended)
+            throw Self.orderError("The message already ended", location: .here())
         }
     }
 
@@ -346,5 +498,25 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             errorCode: .idError,
             location: location
         )
+    }
+
+    @inline(never)
+    private static func responseBeforeRequestError(
+        errorCode: HTTP3ErrorCode?,
+        location: HTTP3Error.SourceLocation
+    ) -> HTTP3Error {
+        HTTP3Error(
+            code: .malformedMessage,
+            message: "A HTTP response was sent before a request",
+            cause: nil,
+            errorCode: errorCode,
+            location: location
+        )
+    }
+
+    /// An outbound part written out of order. This is a misuse of our own API, so it never goes on the wire.
+    @inline(never)
+    private static func orderError(_ message: String, location: HTTP3Error.SourceLocation) -> HTTP3Error {
+        HTTP3Error(code: .unexpectedFrame, message: message, cause: nil, errorCode: nil, location: location)
     }
 }
