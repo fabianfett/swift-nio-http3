@@ -21,8 +21,10 @@ enum HTTP3FrameValidator: ~Copyable {
     case outgoingControlStream(OutgoingControlStreamValidator)
     case incomingPushStream(IncomingPushStreamValidator)
     case outgoingPushStream(OutgoingPushStreamValidator)
-    case incomingRequestStream(ServerRequestStreamValidator)
-    case outgoingRequestStream(ClientRequestStreamValidator)
+    /// A request stream on a server.
+    case incomingRequestStream(RequestStreamValidator)
+    /// A request stream on a client.
+    case outgoingRequestStream(RequestStreamValidator)
 
     /// Checks the order of frames is valid for a control stream.
     /// I.e. first the settings, and then anything but settings after that.
@@ -175,343 +177,6 @@ enum HTTP3FrameValidator: ~Copyable {
         }
     }
 
-    /// Checks the order of frames read and written is correct for a request stream.
-    /// It looks at both request and response frames.
-    /// When using this validator for a client, the request frames are the outbound and the response frames are inbound.
-    /// This is reversed for a server.
-    private struct RequestStreamValidator: ~Copyable {
-        /// Models the state of one side of the connection.
-        enum State {
-            /// Nothing has happened yet.
-            case idle
-            /// Headers have been processed. We may or may not have also received data.
-            case headersProcessed(ContentLengthVerifier, requestMethod: HTTPRequest.Method)
-            /// Trailers have been processed. Nothing more should be received now.
-            case trailersProcessed(requestMethod: HTTPRequest.Method)
-            /// We previously hit an error so we're refusing to do anything now.
-            case previousError
-        }
-
-        private var requestState: State
-        private var responseState: State
-
-        private init(requestState: consuming State, responseState: consuming State) {
-            self.requestState = requestState
-            self.responseState = responseState
-        }
-
-        init() {
-            self.init(requestState: .idle, responseState: .idle)
-        }
-
-        mutating func processResponseFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            let existingRequestState = self.requestState
-            let existingResponseState = self.responseState
-            _ = consume self  // Force us to always choose a new state
-            switch (existingRequestState, existingResponseState) {
-            case (.idle, _):
-                // There is no request yet, we can't have a response
-                self = .init(requestState: existingRequestState, responseState: .previousError)
-                return .emitStreamError(
-                    HTTP3Error(
-                        code: .malformedMessage,
-                        message: "A HTTP response was sent before a request",
-                        cause: nil,
-                        errorCode: .messageError,
-                        location: .here()
-                    )
-                )
-            case (.previousError, _), (_, .previousError):
-                // we previously hit an error, so we refuse to do anything now
-                self = .init(requestState: existingRequestState, responseState: existingResponseState)
-                return .previousError
-            case (.headersProcessed(_, let requestMethod), .idle), (.trailersProcessed(let requestMethod), .idle):
-                // response side is idle, so we haven't received anything yet. Expect head
-                switch frame {
-                case .headers(let headers):
-                    // A response MAY consist of multiple messages when and only when one or more interim responses (1xx; see Section 15.2 of [HTTP]) precede a final response to the same request.
-                    // Interim responses do not contain content or trailer sections.
-                    if headers.representsInterimResponse {
-                        // This header doesn't affect our state because it's interim. We just pass it through
-                        self = .init(requestState: existingRequestState, responseState: existingResponseState)
-                        return .forwardFrame(frame)
-                    } else {
-                        switch ContentLengthVerifier.verifyingResponse(headers.fields, requestMethod: requestMethod) {
-                        case .valid(let verifier):
-                            self = .init(
-                                requestState: existingRequestState,
-                                responseState: .headersProcessed(verifier, requestMethod: requestMethod)
-                            )
-                            return .forwardFrame(frame)
-                        case .malformed(let error):
-                            self = .init(requestState: existingRequestState, responseState: .previousError)
-                            return .emitStreamError(HTTP3Error(error, location: .here()))
-                        }
-                    }
-                case .data, .pushPromise, .maxPushID, .goaway, .settings, .cancelPush:
-                    self = .init(requestState: existingRequestState, responseState: .previousError)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected headers, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            case (.headersProcessed, .headersProcessed(let verifier, let requestMethod)),
-                (.trailersProcessed, .headersProcessed(let verifier, let requestMethod)):
-                // response side is headersProcessed. Expect data or trailers
-                switch frame {
-                case .headers:
-                    // These are the trailers
-                    switch verifier.endOfMessage() {
-                    case .valid:
-                        self = .init(
-                            requestState: existingRequestState,
-                            responseState: .trailersProcessed(requestMethod: requestMethod)
-                        )
-                        return .forwardFrame(frame)
-                    case .malformed(let error):
-                        self = .init(requestState: existingRequestState, responseState: .previousError)
-                        return .emitStreamError(HTTP3Error(error, location: .here()))
-                    }
-                case .data(let data):
-                    switch verifier.receivedData(length: data.payload.readableBytes) {
-                    case .valid(let verifier):
-                        self = .init(
-                            requestState: existingRequestState,
-                            responseState: .headersProcessed(verifier, requestMethod: requestMethod)
-                        )
-                        return .forwardFrame(frame)
-                    case .malformed(let error):
-                        self = .init(requestState: existingRequestState, responseState: .previousError)
-                        return .emitStreamError(HTTP3Error(error, location: .here()))
-                    }
-                case .pushPromise, .maxPushID, .goaway, .settings, .cancelPush:
-                    self = .init(requestState: existingRequestState, responseState: .previousError)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected headers or data, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            case (.headersProcessed, .trailersProcessed), (.trailersProcessed, .trailersProcessed):
-                switch frame {
-                case .cancelPush, .goaway, .maxPushID, .settings, .pushPromise, .data, .headers:
-                    // response side is trailersProcessed. We should not be receiving anything more
-                    self = .init(requestState: existingRequestState, responseState: .previousError)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected no further frames after response trailers, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            }
-        }
-
-        mutating func processRequestFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            // Receipt of an invalid sequence of frames MUST be treated as a connection error of type H3_FRAME_UNEXPECTED
-            let existingRequestState = self.requestState
-            let existingResponseState = self.responseState
-            _ = consume self  // Force us to always choose a new state
-            switch (existingRequestState, existingResponseState) {
-            case (.previousError, _), (_, .previousError):
-                // we previously hit an error, so we refuse to do anything now
-                self = .init(requestState: existingRequestState, responseState: existingResponseState)
-                return .previousError
-            case (.idle, _):
-                // This should be headers
-                switch frame {
-                case .headers(let headers):
-                    guard
-                        let requestMethod = headers.fields.first(where: { $0.name == .method })
-                            .flatMap({ HTTPRequest.Method($0.value) })
-                    else {
-                        self = .init(requestState: .previousError, responseState: existingResponseState)
-                        return .emitStreamError(
-                            HTTP3Error(
-                                code: .malformedMessage,
-                                message: "Request is missing a valid :method",
-                                cause: nil,
-                                errorCode: .messageError,
-                                location: .here()
-                            )
-                        )
-                    }
-                    switch ContentLengthVerifier.verifyingRequest(headers.fields, requestMethod: requestMethod) {
-                    case .valid(let verifier):
-                        self = .init(
-                            requestState: .headersProcessed(verifier, requestMethod: requestMethod),
-                            responseState: existingResponseState
-                        )
-                        return .forwardFrame(frame)
-                    case .malformed(let error):
-                        self = .init(requestState: .previousError, responseState: existingResponseState)
-                        return .emitStreamError(HTTP3Error(error, location: .here()))
-                    }
-                case .cancelPush, .goaway, .maxPushID, .settings, .pushPromise, .data:
-                    self = .init(requestState: .previousError, responseState: existingResponseState)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected headers, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            case (.headersProcessed(let verifier, let requestMethod), _):
-                // This should be data or trailers
-                switch frame {
-                case .headers:
-                    // these are the trailers
-                    switch verifier.endOfMessage() {
-                    case .valid:
-                        self = .init(
-                            requestState: .trailersProcessed(requestMethod: requestMethod),
-                            responseState: existingResponseState
-                        )
-                        return .forwardFrame(frame)
-                    case .malformed(let error):
-                        self = .init(requestState: .previousError, responseState: existingResponseState)
-                        return .emitStreamError(HTTP3Error(error, location: .here()))
-                    }
-                case .data(let data):
-                    // This is the body
-                    switch verifier.receivedData(length: data.payload.readableBytes) {
-                    case .valid(let verifier):
-                        self = .init(
-                            requestState: .headersProcessed(verifier, requestMethod: requestMethod),
-                            responseState: existingResponseState
-                        )
-                        return .forwardFrame(frame)
-                    case .malformed(let error):
-                        self = .init(requestState: .previousError, responseState: existingResponseState)
-                        return .emitStreamError(HTTP3Error(error, location: .here()))
-                    }
-                case .cancelPush, .goaway, .maxPushID, .settings, .pushPromise:
-                    // Any other frame is an error
-                    self = .init(requestState: .previousError, responseState: existingResponseState)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected headers or data, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            case (.trailersProcessed, _):
-                switch frame {
-                case .cancelPush, .goaway, .maxPushID, .settings, .pushPromise, .data, .headers:
-                    // We already got request trailers, so nothing more can go in the request now
-                    self = .init(requestState: .previousError, responseState: existingResponseState)
-                    return .emitConnectionError(
-                        HTTP3Error(
-                            code: .unexpectedFrame,
-                            message: "Expected no further frames after request trailers, got \(frame.type)",
-                            cause: nil,
-                            errorCode: .frameUnexpected,
-                            location: .here()
-                        )
-                    )
-                }
-            }
-        }
-
-        /// Records that the inbound request stream has closed.
-        mutating func processInboundRequestStreamClosed() -> InboundClosedAction {
-            let requestState = self.requestState
-            switch requestState {
-            case .idle:
-                // The input closed before we saw a *complete* request. Per RFC 9114 § 4.1:
-                // "If a client-initiated stream terminates without enough of the HTTP message to provide a complete
-                //  response, the server SHOULD abort its response stream with the error code H3\_REQUEST\_INCOMPLETE".
-                //
-                // We therefore need to reset the stream.
-                self = .init(requestState: .previousError, responseState: .previousError)
-                return .resetStream(
-                    HTTP3Error(
-                        code: .peerTerminatedInboundStream,
-                        message: "Inbound request stream closed before a complete request was received",
-                        cause: nil,
-                        errorCode: .requestIncomplete,
-                        location: .here()
-                    )
-                )
-
-            case .headersProcessed(let verifier, _):
-                switch verifier.endOfMessage() {
-                case .valid:
-                    return .doNothing
-                case .malformed(let error):
-                    // Content-length mismatch: the request is malformed (RFC 9114 § 4.1.2).
-                    self = .init(requestState: .previousError, responseState: .previousError)
-                    return .resetStream(HTTP3Error(error, location: .here()))
-                }
-
-            case .trailersProcessed:
-                // If we have processed trailers, we have seen the full request.
-                return .doNothing
-
-            case .previousError:
-                // There was already an error. That will result in the stream closing anyway.
-                return .doNothing
-            }
-        }
-
-        /// Records that the inbound response stream has closed.
-        func processInboundResponseStreamClosed() -> InboundClosedAction {
-            switch self.responseState {
-            case .idle:
-                // The input closed before we saw a *complete* response. Per RFC 9114 § 4.1.1:
-                // "... if a stream is cancelled after receiving a partial response, the response SHOULD NOT be used".
-                //
-                // We therefore need to inform the downstream so they can decide what to do with the incomplete response.
-                //
-                // This is not a stream or connection error, so we don't modify the request or response state.
-                return .notifyDownstream(
-                    HTTP3Error(
-                        code: .peerTerminatedInboundStream,
-                        message: "Inbound response stream closed before a complete response was received",
-                        cause: nil,
-                        errorCode: nil,
-                        location: .here()
-                    )
-                )
-
-            case .headersProcessed(let verifier, _):
-                switch verifier.endOfMessage() {
-                case .valid:
-                    return .doNothing
-                case .malformed(let error):
-                    // Content-length mismatch: the response is malformed (RFC 9114 § 4.1.2).
-                    return .resetStream(HTTP3Error(error, location: .here()))
-                }
-
-            case .trailersProcessed:
-                // If we have processed trailers, we have seen the full response.
-                return .doNothing
-
-            case .previousError:
-                // There was already an error. That will result in the stream closing anyway.
-                return .doNothing
-            }
-        }
-    }
-
     /// The action to take when the inbound side of a stream closes.
     enum InboundClosedAction {
         /// We received the full request or response before the inbound closed. As such, there is nothing to do.
@@ -526,41 +191,198 @@ enum HTTP3FrameValidator: ~Copyable {
         case resetStream(HTTP3Error)
     }
 
-    struct ServerRequestStreamValidator: ~Copyable {
-        private var underlying = RequestStreamValidator()
+    /// Checks the frames read and written on a request stream, by mapping them to the message events of an
+    /// ``HTTP3RequestStreamValidator``.
+    ///
+    /// For a server, the request frames are inbound and the response frames are outbound. This is reversed for a
+    /// client.
+    ///
+    /// ``HTTP3RequestStreamValidator`` only checks the peer's content against its content-length (RFC 9114 § 4.1.2).
+    /// This one also checks the body we write against our own content-length, so that we don't send a malformed
+    /// message.
+    ///
+    /// Unlike the other validators, this one doesn't remember errors: ``HTTP3StreamStateMachine`` stops using the
+    /// validator once it reported one.
+    struct RequestStreamValidator: ~Copyable {
+        private var validator: HTTP3RequestStreamValidator
 
-        /// Validates an inbound request frame.
+        /// The method of the stream's request, once its head was seen: inbound for a server, outbound for a client.
+        private var requestMethod: HTTPRequest.Method?
+
+        /// Counts the body we write against the content-length of our final head, once it was written.
+        private var outboundContentLength: ContentLengthVerifier?
+
+        private var isServer: Bool {
+            self.validator.connectionType == .server
+        }
+
+        init(connectionType: HTTP3ConnectionType) {
+            self.validator = HTTP3RequestStreamValidator(connectionType: connectionType)
+            self.requestMethod = nil
+            self.outboundContentLength = nil
+        }
+
+        /// Validates an inbound frame.
         mutating func processInboundFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            self.underlying.processRequestFrame(frame)
+            let length =
+                if case .data(let data) = frame {
+                    data.payload.readableBytes
+                } else {
+                    0
+                }
+            switch self.validator.receivedFrame(frame.type, length: length) {
+            case .decodeHead:
+                guard case .headers(let headers) = frame else {
+                    preconditionFailure("Only a HEADERS frame carries a head")
+                }
+                // The channel API validates HEADERS frames after QPACK decoding them, so the head is already decoded.
+                do throws(HTTP3Error) {
+                    if self.isServer {
+                        let requestMethod = try Self.method(of: headers)
+                        try self.validator.decodedHead(
+                            isInformational: false,
+                            fields: headers.fields,
+                            requestMethod: requestMethod
+                        )
+                        self.requestMethod = requestMethod
+                    } else {
+                        guard let requestMethod = self.requestMethod else {
+                            preconditionFailure("The validator announced a response before the request was written")
+                        }
+                        // Only a client receives (interim) responses.
+                        try self.validator.decodedHead(
+                            isInformational: headers.representsInterimResponse,
+                            fields: headers.fields,
+                            requestMethod: requestMethod
+                        )
+                    }
+                } catch {
+                    return .emitStreamError(error)
+                }
+                return .forwardFrame(frame)
+            case .decodeTrailers:
+                return .forwardFrame(frame)
+            case .body:
+                return .forwardFrame(frame)
+            case .ignore:
+                preconditionFailure("An HTTP3Frame is never of an unknown type")
+            case .connectionError(let error):
+                return .emitConnectionError(error)
+            case .streamError(let error):
+                return .emitStreamError(error)
+            }
         }
 
-        /// Validates an outbound response frame.
+        /// Validates an outbound frame.
+        ///
+        /// A frame written out of order is a misuse of our own API, not a protocol error, so it's a stream error which
+        /// isn't sent to the peer.
         mutating func processOutboundFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            self.underlying.processResponseFrame(frame)
+            do throws(HTTP3Error) {
+                switch frame {
+                case .headers(let headers):
+                    // The channel API doesn't say whether HEADERS carry a head or trailers: that depends on what was
+                    // written before. Once the final head was written, they are trailers.
+                    if let outboundContentLength = self.outboundContentLength {
+                        _ = try Self.verified(outboundContentLength.endOfMessage())
+                        try self.validator.willWriteTrailers()
+                    } else {
+                        try self.willWriteHead(headers)
+                    }
+                case .data(let data):
+                    try self.validator.willWriteBody()
+                    // The validator only lets a body through after the final head, which set the verifier.
+                    if let outboundContentLength = self.outboundContentLength {
+                        self.outboundContentLength = try Self.verified(
+                            outboundContentLength.receivedData(length: data.payload.readableBytes)
+                        )
+                    }
+                case .cancelPush, .goaway, .maxPushID, .settings, .pushPromise:
+                    // RFC 9114 § 7.2: these frames are only allowed on the control stream. PUSH_PROMISE frames are
+                    // allowed on request streams, but this implementation doesn't support server push.
+                    throw Self.unwritableFrameError(type: frame.type, location: .here())
+                }
+                return .forwardFrame(frame)
+            } catch {
+                return .emitStreamError(error)
+            }
         }
 
-        /// Records that the inbound request stream has closed.
+        private mutating func willWriteHead(_ headers: HTTP3Frame.Headers) throws(HTTP3Error) {
+            if self.isServer {
+                // Only a server writes (interim) responses.
+                let isInformational = headers.representsInterimResponse
+                try self.validator.willWriteHead(isInformational: isInformational)
+                if !isInformational, let requestMethod = self.requestMethod {
+                    self.outboundContentLength = try Self.verified(
+                        ContentLengthVerifier.verifyingResponse(headers.fields, requestMethod: requestMethod)
+                    )
+                }
+            } else {
+                let requestMethod = try Self.method(of: headers)
+                try self.validator.willWriteHead(isInformational: false)
+                self.requestMethod = requestMethod
+                self.outboundContentLength = try Self.verified(
+                    ContentLengthVerifier.verifyingRequest(headers.fields, requestMethod: requestMethod)
+                )
+            }
+        }
+
+        /// Records that the inbound side of the stream has closed.
         mutating func processInboundClosed() -> InboundClosedAction {
-            self.underlying.processInboundRequestStreamClosed()
-        }
-    }
-
-    struct ClientRequestStreamValidator: ~Copyable {
-        private var underlying = RequestStreamValidator()
-
-        /// Validates an inbound response frame.
-        mutating func processInboundFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            self.underlying.processResponseFrame(frame)
-        }
-
-        /// Validates an outbound request frame.
-        mutating func processOutboundFrame(_ frame: HTTP3Frame) -> ProcessFrameAction {
-            self.underlying.processRequestFrame(frame)
+            switch self.validator.receivedEnd() {
+            case .complete:
+                return .doNothing
+            case .incompleteRequest(let error):
+                return .resetStream(error)
+            case .incompleteResponse(let error):
+                return .notifyDownstream(error)
+            case .malformedMessage(let error):
+                // Content-length mismatch: the message is malformed (RFC 9114 § 4.1.2).
+                return .resetStream(error)
+            }
         }
 
-        /// Records that the inbound response stream has closed.
-        func processInboundClosed() -> InboundClosedAction {
-            self.underlying.processInboundResponseStreamClosed()
+        private static func verified(
+            _ verdict: ContentLengthVerifier.Verdict
+        ) throws(HTTP3Error) -> ContentLengthVerifier {
+            switch verdict {
+            case .valid(let verifier):
+                return verifier
+            case .malformed(let error):
+                throw HTTP3Error(error, location: .here())
+            }
+        }
+
+        /// The method of a request head.
+        private static func method(of headers: HTTP3Frame.Headers) throws(HTTP3Error) -> HTTPRequest.Method {
+            guard
+                let requestMethod = headers.fields.first(where: { $0.name == .method })
+                    .flatMap({ HTTPRequest.Method($0.value) })
+            else {
+                throw HTTP3Error(
+                    code: .malformedMessage,
+                    message: "Request is missing a valid :method",
+                    cause: nil,
+                    errorCode: .messageError,
+                    location: .here()
+                )
+            }
+            return requestMethod
+        }
+
+        @inline(never)
+        private static func unwritableFrameError(
+            type: HTTP3FrameType,
+            location: HTTP3Error.SourceLocation
+        ) -> HTTP3Error {
+            HTTP3Error(
+                code: .unexpectedFrame,
+                message: "A \(type) frame can't be written on a request stream",
+                cause: nil,
+                errorCode: nil,
+                location: location
+            )
         }
     }
 
@@ -671,10 +493,10 @@ enum HTTP3FrameValidator: ~Copyable {
     init(streamType: HTTP3StreamType.Framed, incoming: Bool) {
         switch (streamType, incoming) {
         case (.control, true): self = .incomingControlStream(.init())
-        case (.request, true): self = .incomingRequestStream(.init())
+        case (.request, true): self = .incomingRequestStream(.init(connectionType: .server))
         case (.push, true): self = .incomingPushStream(.init())
         case (.control, false): self = .outgoingControlStream(.init())
-        case (.request, false): self = .outgoingRequestStream(.init())
+        case (.request, false): self = .outgoingRequestStream(.init(connectionType: .client))
         case (.push, false): self = .outgoingPushStream(.init())
         }
     }
@@ -778,13 +600,13 @@ enum HTTP3FrameValidator: ~Copyable {
 
     /// Records that the inbound side of the stream has closed.
     mutating func processInboundClosed() -> InboundClosedAction {
-        switch self {
+        switch consume self {
         case .incomingRequestStream(var validator):
             let result = validator.processInboundClosed()
             self = .incomingRequestStream(validator)
             return result
 
-        case .outgoingRequestStream(let validator):
+        case .outgoingRequestStream(var validator):
             let result = validator.processInboundClosed()
             self = .outgoingRequestStream(validator)
             return result

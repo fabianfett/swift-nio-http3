@@ -516,17 +516,16 @@ struct HTTP3StreamStateMachineTests {
     @Test func writeEncodeOutOfSequence() {
         var machine = HTTP3StreamStateMachine(streamType: .request, incoming: false)
 
-        // Write request DATA (before headers). This is an error
+        // Write request DATA (before headers). This is a misuse of our own API, so the error isn't sent to the peer.
         let action = machine.willWriteFrame(.data(.init()))
         switch action {
-        case .wouldBeConnectionError(let error):
-            expectH3Error(
-                code: .unexpectedFrame,
-                h3ErrorCode: .frameUnexpected,
-                message: "Expected headers, got data"
-            ) {
-                throw error
-            }
+        case .wouldBeStreamError(let error):
+            expectH3ErrorEqual(
+                error: error,
+                expectedCode: .unexpectedFrame,
+                expectedH3ErrorCode: nil,
+                expectedMessage: "The head must be written before the body"
+            )
         default:
             Issue.record("Unexpected action \(action)")
         }

@@ -449,14 +449,16 @@ struct NIOHTTP3StreamHandlerTests {
 
         let channel = EmbeddedChannel(handlers: [handler, errorRecorder], loop: eventLoop)
 
-        // write out response (invalid because we didn't get a request)
-        expectH3Error(code: .malformedMessage, h3ErrorCode: .messageError) {
+        // write out response (invalid because we didn't get a request). This is a misuse of our own API, so the
+        // error isn't sent to the peer.
+        #expect {
             try channel.writeOutbound(HTTP3Frame.headers([]))
+        } throws: { error in
+            let error = error as? HTTP3Error
+            return error?.code == .malformedMessage && error?.h3ErrorCode == nil
         }
-        expectH3Error(code: .malformedMessage, h3ErrorCode: .messageError) {
-            let thrownError = try errorPromise.futureResult.wait()
-            throw thrownError
-        }
+        let caughtError = try errorPromise.futureResult.wait()
+        expectH3ErrorEqual(error: caughtError, expectedCode: .malformedMessage, expectedH3ErrorCode: nil)
         // Nothing was written.
         #expect(try channel.readOutbound(as: ByteBuffer.self) == nil)
     }
@@ -499,9 +501,9 @@ struct NIOHTTP3StreamHandlerTests {
     @available(anyAppleOS 27, *)
     @Test func writeConnectionError() throws {
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: false),
-            streamID: 5,
-            streamType: .request,
+            stateMachine: .init(streamType: .control, incoming: false),
+            streamID: 3,
+            streamType: .control,
             qpackCoder: makeTestQPACKCoder(),
             preferHuffmanEncoding: false,
             delegate: TestDelegate(),
@@ -513,9 +515,11 @@ struct NIOHTTP3StreamHandlerTests {
 
         let channel = EmbeddedChannel(handlers: [handler, errorRecorder], loop: eventLoop)
 
-        // write out a settings frame. This is invalid, because this is a request stream
+        // Write a settings frame, then a data frame. This is invalid, because this is a control stream. (On a request
+        // stream, writing out of order is a misuse of our own API, which is a stream error.)
+        try channel.writeOutbound(HTTP3Frame.settings(.init()))
         expectH3Error(code: .unexpectedFrame, h3ErrorCode: .frameUnexpected) {
-            try channel.writeOutbound(HTTP3Frame.settings(.init()))
+            try channel.writeOutbound(HTTP3Frame.data(.init()))
         }
         expectH3Error(code: .unexpectedFrame, h3ErrorCode: .frameUnexpected) {
             let thrownError = try errorPromise.futureResult.wait()
